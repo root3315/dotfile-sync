@@ -49,6 +49,15 @@ dotfile-sync restore
 
 # This will restore all backed-up files to your home directory
 # Existing files get renamed to .old just in case
+
+# Interactive mode - resolve conflicts one by one
+dotfile-sync restore --interactive
+
+# Shows diff between local and backup, lets you choose:
+# - Keep local file
+# - Restore from backup
+# - Merge manually
+# - Skip/restore all remaining
 ```
 
 ### Check status
@@ -102,12 +111,11 @@ dotfile-sync/
 - No external dependencies, just Python 3 standard library
 - Manifest is JSON so you can inspect it if needed
 - Old files get `.old` suffix during restore (manual cleanup required)
-- No automatic conflict resolution - last write wins
+- Use `--interactive` mode to resolve conflicts manually
 
 ## Todo
 
 Maybe someday:
-- Interactive conflict resolution
 - Sync to remote storage (S3, etc.)
 - Selective file sync
 

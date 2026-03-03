@@ -8,6 +8,7 @@ import sys
 import shutil
 import hashlib
 import json
+import difflib
 from pathlib import Path
 from datetime import datetime
 
@@ -97,6 +98,296 @@ def save_manifest(backup_dir, manifest):
     manifest_file = Path(backup_dir) / "manifest.json"
     with open(manifest_file, "w") as f:
         json.dump(manifest, f, indent=2)
+
+
+def detect_conflicts(backup_dir, verbose=False):
+    """Detect conflicts between local files and backup."""
+    backup_path = Path(backup_dir)
+
+    if not backup_path.exists():
+        return []
+
+    manifest = load_manifest(backup_dir)
+    conflicts = []
+
+    for rel_path, info in manifest["files"].items():
+        local_file = Path.home() / rel_path
+        backup_file = backup_path / rel_path
+
+        if not backup_file.exists():
+            continue
+
+        if not local_file.exists():
+            continue
+
+        local_hash = compute_file_hash(local_file)
+        backup_hash = info.get("hash")
+
+        if local_hash != backup_hash:
+            conflicts.append({
+                "path": rel_path,
+                "local_file": local_file,
+                "backup_file": backup_file,
+                "local_hash": local_hash,
+                "backup_hash": backup_hash,
+                "info": info
+            })
+
+    return conflicts
+
+
+def show_diff(local_file, backup_file, context=3):
+    """Show a unified diff between local and backup files."""
+    try:
+        with open(local_file, "r", errors="replace") as f:
+            local_lines = f.readlines()
+        with open(backup_file, "r", errors="replace") as f:
+            backup_lines = f.readlines()
+
+        diff = difflib.unified_diff(
+            local_lines,
+            backup_lines,
+            fromfile=f"local: {local_file}",
+            tofile=f"backup: {backup_file}",
+            n=context
+        )
+        return "".join(diff)
+    except (IOError, OSError):
+        return None
+
+
+def resolve_conflict(conflict, verbose=False):
+    """Interactively resolve a single conflict."""
+    print()
+    print(f"Conflict: {conflict['path']}")
+    print("-" * 60)
+
+    local_file = conflict["local_file"]
+    backup_file = conflict["backup_file"]
+
+    local_mtime = datetime.fromtimestamp(local_file.stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+    backup_mtime = datetime.fromtimestamp(backup_file.stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+
+    print(f"  Local file:  {local_file}")
+    print(f"    Modified:  {local_mtime}")
+    print(f"  Backup file: {backup_file}")
+    print(f"    Modified:  {backup_mtime}")
+    print()
+
+    diff = show_diff(local_file, backup_file)
+    if diff:
+        print("Diff (local -> backup):")
+        print(diff)
+        print()
+
+    print("Options:")
+    print("  [k] Keep local file (skip this file)")
+    print("  [r] Restore from backup (overwrite local)")
+    print("  [m] Merge manually (edit both files)")
+    print("  [s] Skip all remaining conflicts (keep local)")
+    print("  [a] Restore all remaining conflicts (use backup)")
+    print("  [q] Quit restore operation")
+    print()
+
+    while True:
+        try:
+            choice = input("Your choice: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return "quit"
+
+        if choice == "k":
+            return "keep"
+        elif choice == "r":
+            return "restore"
+        elif choice == "m":
+            print(f"  Opening local file:  {local_file}")
+            print(f"  Opening backup file: {backup_file}")
+            print("  After editing, run 'sync' to update backup with your merged version.")
+            return "merge"
+        elif choice == "s":
+            return "skip_all"
+        elif choice == "a":
+            return "restore_all"
+        elif choice == "q":
+            return "quit"
+        else:
+            print("  Invalid choice. Please enter k, r, m, s, a, or q.")
+
+
+def restore_from_backup(backup_dir, verbose=False, interactive=False):
+    """Restore dotfiles from the backup directory."""
+    backup_path = Path(backup_dir)
+
+    if not backup_path.exists():
+        print(f"Error: Backup directory does not exist: {backup_dir}")
+        return 0, 0
+
+    manifest = load_manifest(backup_dir)
+    restored = 0
+    skipped = 0
+
+    if interactive:
+        conflicts = detect_conflicts(backup_dir, verbose)
+        if conflicts:
+            print(f"Found {len(conflicts)} conflict(s) to resolve.")
+            print()
+
+            skip_all = False
+            restore_all = False
+
+            for conflict in conflicts:
+                if skip_all:
+                    skipped += 1
+                    if verbose:
+                        print(f"  [SKIP] {conflict['path']}")
+                    continue
+
+                if restore_all:
+                    source = conflict["backup_file"]
+                    dest = Path.home() / conflict["path"]
+
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+
+                    if dest.exists():
+                        backup_old = dest.with_suffix(dest.suffix + ".old")
+                        if dest.is_file():
+                            shutil.copy2(dest, backup_old)
+                        elif dest.is_dir():
+                            if backup_old.exists():
+                                shutil.rmtree(backup_old)
+                            shutil.copytree(dest, backup_old)
+
+                    if source.is_file():
+                        shutil.copy2(source, dest)
+                    elif source.is_dir():
+                        if dest.exists():
+                            shutil.rmtree(dest)
+                        shutil.copytree(source, dest)
+
+                    restored += 1
+                    if verbose:
+                        print(f"  [RESTORED] {conflict['path']}")
+                    continue
+
+                resolution = resolve_conflict(conflict, verbose)
+
+                if resolution == "keep":
+                    skipped += 1
+                    if verbose:
+                        print(f"  [KEEP LOCAL] {conflict['path']}")
+                elif resolution == "restore":
+                    source = conflict["backup_file"]
+                    dest = Path.home() / conflict["path"]
+
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+
+                    if dest.exists():
+                        backup_old = dest.with_suffix(dest.suffix + ".old")
+                        if dest.is_file():
+                            shutil.copy2(dest, backup_old)
+                        elif dest.is_dir():
+                            if backup_old.exists():
+                                shutil.rmtree(backup_old)
+                            shutil.copytree(dest, backup_old)
+
+                    if source.is_file():
+                        shutil.copy2(source, dest)
+                    elif source.is_dir():
+                        if dest.exists():
+                            shutil.rmtree(dest)
+                        shutil.copytree(source, dest)
+
+                    restored += 1
+                    if verbose:
+                        print(f"  [RESTORED] {conflict['path']}")
+                elif resolution == "merge":
+                    skipped += 1
+                    print(f"  [MANUAL MERGE] {conflict['path']}")
+                elif resolution == "skip_all":
+                    skip_all = True
+                    skipped += 1
+                    if verbose:
+                        print(f"  [SKIP] {conflict['path']}")
+                elif resolution == "restore_all":
+                    restore_all = True
+                    source = conflict["backup_file"]
+                    dest = Path.home() / conflict["path"]
+
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+
+                    if dest.exists():
+                        backup_old = dest.with_suffix(dest.suffix + ".old")
+                        if dest.is_file():
+                            shutil.copy2(dest, backup_old)
+                        elif dest.is_dir():
+                            if backup_old.exists():
+                                shutil.rmtree(backup_old)
+                            shutil.copytree(dest, backup_old)
+
+                    if source.is_file():
+                        shutil.copy2(source, dest)
+                    elif source.is_dir():
+                        if dest.exists():
+                            shutil.rmtree(dest)
+                        shutil.copytree(source, dest)
+
+                    restored += 1
+                    if verbose:
+                        print(f"  [RESTORED] {conflict['path']}")
+                elif resolution == "quit":
+                    print("Restore operation cancelled by user.")
+                    return restored, skipped
+
+            print()
+            print(f"Conflict resolution complete. {restored} restored, {skipped} skipped.")
+            return restored, skipped
+
+    for rel_path, info in manifest["files"].items():
+        source = backup_path / rel_path
+        dest = Path.home() / rel_path
+
+        if not source.exists():
+            if verbose:
+                print(f"  [MISSING] {rel_path}")
+            skipped += 1
+            continue
+
+        current_hash = compute_file_hash(dest) if dest.exists() else None
+        backup_hash = info.get("hash")
+
+        if current_hash == backup_hash:
+            if verbose:
+                print(f"  [UNCHANGED] {rel_path}")
+            skipped += 1
+            continue
+
+        if dest.exists():
+            backup_old = dest.with_suffix(dest.suffix + ".old")
+            if dest.is_file():
+                shutil.copy2(dest, backup_old)
+            elif dest.is_dir():
+                if backup_old.exists():
+                    shutil.rmtree(backup_old)
+                shutil.copytree(dest, backup_old)
+            if verbose:
+                print(f"  [RESTORED] {rel_path} (old saved as {backup_old.name})")
+        else:
+            if verbose:
+                print(f"  [RESTORED] {rel_path}")
+
+        dest.parent.mkdir(parents=True, exist_ok=True)
+
+        if source.is_file():
+            shutil.copy2(source, dest)
+        elif source.is_dir():
+            if dest.exists():
+                shutil.rmtree(dest)
+            shutil.copytree(source, dest)
+
+        restored += 1
+
+    return restored, skipped
 
 
 def sync_to_backup(backup_dir, verbose=False):
@@ -275,12 +566,14 @@ def main():
         print("Options:")
         print("  --backup-dir DIR  Use custom backup directory")
         print("  --verbose, -v     Show verbose output")
+        print("  --interactive, -i Interactive conflict resolution")
         sys.exit(1)
-    
+
     command = sys.argv[1]
     backup_dir = DEFAULT_BACKUP_DIR
     verbose = False
-    
+    interactive = False
+
     args = sys.argv[2:]
     i = 0
     while i < len(args):
@@ -290,29 +583,32 @@ def main():
         elif args[i] in ("--verbose", "-v"):
             verbose = True
             i += 1
+        elif args[i] in ("--interactive", "-i"):
+            interactive = True
+            i += 1
         else:
             i += 1
-    
+
     if command == "init":
         init_backup_dir(backup_dir)
         print(f"Initialized backup directory: {backup_dir}")
-    
+
     elif command == "sync":
         print("Syncing dotfiles to backup...")
         backed_up, skipped = sync_to_backup(backup_dir, verbose)
         print(f"Done. {backed_up} backed up, {skipped} unchanged.")
-    
+
     elif command == "restore":
         print("Restoring dotfiles from backup...")
-        restored, skipped = restore_from_backup(backup_dir, verbose)
+        restored, skipped = restore_from_backup(backup_dir, verbose, interactive)
         print(f"Done. {restored} restored, {skipped} unchanged.")
-    
+
     elif command == "status":
         show_status(backup_dir, verbose)
-    
+
     elif command == "list":
         list_files(backup_dir)
-    
+
     else:
         print(f"Unknown command: {command}")
         sys.exit(1)
